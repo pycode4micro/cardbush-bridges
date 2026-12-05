@@ -9,6 +9,7 @@ import { Bridge } from './bridge.mjs';
 import { configure, configurationError } from './config.mjs';
 import { connectBridge } from '../../shared/connect.mjs';
 import { createNetwork } from '../../shared/network.mjs';
+import { resumeAccountRotation, saveWeixinLogin } from './account.mjs';
 
 export async function main(command = 'start', { root: directory, args = [], interactive = !!process.stdin.isTTY, network: networkSettings } = {}) {
 const root = await privateDirectory(resolve(directory));
@@ -38,7 +39,9 @@ async function loginCheck(verifyCode, signal) {
   if (result.status === 'scaned_but_redirect' && result.redirect_host) { login.base = apiBase(result.redirect_host); await writeJson(file('login'), login); }
   if (result.status === 'confirmed') {
     if (![result.bot_token, result.ilink_bot_id, result.ilink_user_id].every(s => typeof s === 'string' && s)) throw Error('incomplete_login');
-    await writeJson(file('account'), { id: result.ilink_bot_id, userId: result.ilink_user_id, token: result.bot_token, baseUrl: apiBase(result.baseurl || login.base) });
+    const archive = await saveWeixinLogin(root, { id: result.ilink_bot_id, userId: result.ilink_user_id,
+      token: result.bot_token, baseUrl: apiBase(result.baseurl || login.base) });
+    if (archive) console.log('旧微信队列及待发文件已归档：' + archive);
     console.log('微信登录成功，凭据仅保存在本机私有目录。');
   } else console.log('微信扫码状态：' + result.status);
   if (['expired', 'verify_code_blocked', 'binded_redirect'].includes(result.status)) throw Error('qr_' + result.status);
@@ -59,6 +62,8 @@ async function connect(config, signal, force = false) {
   return connectBridge(config, { root, name: '微信服务', signal, force, fetcher: network.fetch });
 }
 try {
+  const archive = await resumeAccountRotation(root);
+  if (archive) console.log('旧微信队列及待发文件已归档：' + archive);
   if (command === 'init') { await init(); console.log('配置文件：' + file('config')); console.log('Cardbush 回复地址和请求头：' + file('cardbush-connection')); }
   else if (command === 'setup') {
     const config = await init(), input = createInterface({ input: process.stdin, output: process.stdout });
@@ -84,7 +89,8 @@ try {
   const connectionError = { unsupported_cardbush: '当前 Cardbush 尚不支持自动接入，请启动更新后的版本。',
     connection_revoked: '连接已被停用或移除。需要重新连接时运行 cardbush-bridge connect weixin，在 Cardbush 中重新选择会话。',
     connection_rejected: '连接请求已被忽略。需要重新申请时运行 cardbush-bridge connect weixin。',
-    pairing_expired: '等待连接已超时。请打开 Cardbush 后重新运行 cardbush-bridge start weixin。' }[error.message];
+    pairing_expired: '等待连接已超时。请打开 Cardbush 后重新运行 cardbush-bridge start weixin。',
+    queue_account_mismatch: '现有队列属于另一个微信账号或机器人。请用原微信账号重新扫码，旧队列和待发文件仍保留。' }[error.message];
   error.userMessage = connectionError || configurationError(error); throw error;
 } } finally { stop(); await bridge?.close(); await network.close(); await release(); process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
 }

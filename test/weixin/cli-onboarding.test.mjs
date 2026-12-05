@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { Bridge } from '../../src/adapters/weixin/bridge.mjs';
+import { readJson, writeJson } from '../../src/shared/storage.mjs';
 
 for (const command of ['login', 'login-start']) test(`${command} appears in Cardbush before displaying a QR code`, { timeout: 20000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-cli-onboarding-'));
@@ -42,4 +45,37 @@ for (const command of ['login', 'login-start']) test(`${command} appears in Card
     if (child && child.exitCode === null) { const exited = once(child, 'exit'); child.kill(); await exited; }
     server.closeAllConnections(); await new Promise(r => server.close(r)); await rm(root, { recursive: true, force: true });
   }
+});
+
+test('confirmed QR login archives a changed bot queue and keeps the existing Assistant binding', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-cli-rotation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const base = 'http://127.0.0.1:1';
+  const config = { port: 4792, callbackToken: 'b'.repeat(64), cardbush: { url: base + '/api/webhooks/v1/existing/messages', token: 'a'.repeat(64) } };
+  const queue = { version: 1, accountId: 'original-fixture-bot', cursor: 'old-cursor',
+    records: [{ id: 'pending-reply', next: { sequence: 2, text: 'pending text' } }],
+    outbound: [{ eventId: 'pending-file', done: false, filesSent: 0 }] };
+  await mkdir(join(root, 'outbound-files'));
+  await Promise.all([
+    writeJson(join(root, 'config.json'), config),
+    writeJson(join(root, 'account.json'), { id: queue.accountId, userId: 'fixture-user', token: 'previous-token' }),
+    writeJson(join(root, 'queue.json'), queue),
+    writeJson(join(root, 'login.json'), { qrcode: 'fixture-qr', base: 'https://ilinkai.weixin.qq.com', createdAt: Date.now() }),
+    writeFile(join(root, 'outbound-files', 'pending-staged-file'), 'archived file bytes'),
+  ]);
+  const { stdout } = await promisify(execFile)(process.execPath, ['--import', pathToFileURL(resolve('test/weixin/fixtures/cli-fetch.mjs')).href,
+    'bin/cardbush-bridges.mjs', 'login-check', 'weixin', '--proxy', base], {
+    env: { ...process.env, CARDBUSH_WEIXIN_DATA: root, CARDBUSH_WEBHOOK_URL: base, NODE_OPTIONS: '' }, windowsHide: true,
+  });
+  assert.match(stdout, /旧微信队列及待发文件已归档/);
+  assert.match(stdout, /微信登录成功/);
+  const [archiveId] = await readdir(join(root, 'queue-archives'));
+  const archive = join(root, 'queue-archives', archiveId);
+  assert.deepEqual(await readJson(join(archive, 'queue.json')), queue);
+  assert.equal(await readFile(join(archive, 'outbound-files', 'pending-staged-file'), 'utf8'), 'archived file bytes');
+  assert.deepEqual(await readJson(join(root, 'config.json')), config);
+  const account = await readJson(join(root, 'account.json'));
+  assert.equal(account.id, 'fixture-bot');
+  const bridge = await new Bridge(root, config, account, {}).load();
+  assert.deepEqual(bridge.state, { version: 1, accountId: account.id, cursor: '', records: [], outbound: [] });
 });
